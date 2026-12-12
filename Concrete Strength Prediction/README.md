@@ -15,7 +15,7 @@ Error on **mixes the model has never seen**, from five-fold cross-validation rep
 | Lasso | 7.16 | 5.57 | 0.806 |
 | Ridge | 7.20 | 5.56 | 0.804 |
 | Rule of thumb: water/binder and age | 8.36 | 6.43 | 0.736 |
-| Average strength (no model) | 16.32 | 13.18 | 0.000 |
+| Average strength (no model) | 16.32 | 13.18 | -0.005 |
 
 * **XGBoost and random forest are level**; the gap is smaller than the variation between repeats.
 * A simple rule using only the water/binder ratio and age already explains 74% of the variation.
