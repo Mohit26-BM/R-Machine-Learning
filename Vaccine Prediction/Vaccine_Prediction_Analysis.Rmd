@@ -1,0 +1,451 @@
+---
+title: "H1N1 Vaccine Uptake Prediction"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+# Goal
+
+Predict whether a survey respondent got the H1N1 vaccine (`h1n1_vaccine`: 0/1) from their attitudes,
+behaviors, doctor recommendations, and demographics. Binary classification on 26,707 survey rows.
+
+We compare **6 models**: Logistic Regression, Decision Tree, KNN, Naive Bayes, Random Forest and XGBoost. The model is chosen by cross-validation on the training rows; the test rows are only for reporting.
+
+# 1. Load Data
+
+```{r load-data}
+# blank answers must be read as missing, or R treats "" as a category of its own
+df <- read.csv("h1n1_vaccine_prediction.csv", na.strings = c("", "NA"))
+str(df)
+```
+
+# 2. Missing Values
+
+Several columns are missing a large fraction of values — `has_health_insur` is missing for **46%** of
+respondents, `income_level` for **17%**. Too much to just drop rows, so we impute instead.
+
+```{r missing}
+missing_counts <- colSums(is.na(df))
+missing_counts <- sort(missing_counts[missing_counts > 0], decreasing = TRUE)
+
+barplot(
+  rev(missing_counts / nrow(df) * 100),
+  horiz = TRUE, las = 1, cex.names = 0.6,
+  main = "Missing Values by Column (%)", xlab = "% Missing"
+)
+
+missing_counts
+```
+
+# 3. Target Balance: `h1n1_vaccine`
+
+If one class dominates, a model can get high accuracy just by always predicting the majority class. We
+check the split so we know to track precision/recall/F1/ROC-AUC, not just accuracy.
+
+```{r target-balance}
+table(df$h1n1_vaccine)
+prop.table(table(df$h1n1_vaccine))
+
+barplot(
+  table(df$h1n1_vaccine),
+  names.arg = c("Not Vaccinated (0)", "Vaccinated (1)"),
+  main = "Target Class Balance", col = c("steelblue", "darkorange")
+)
+```
+
+About 79% did not get vaccinated vs. 21% who did — a real but moderate imbalance.
+
+# 4. Split, Then Fill Missing Values
+
+The rows are split **first** (80/20, keeping the 79/21 class balance in both parts).
+
+**"Not answered" is information.** 46% of respondents have no health insurance answer, and they were vaccinated far less often than those who said they were insured. Filling the gap with the most common answer would record them all as insured. So for each number column with more than 1% missing, an extra `_missing` column notes who did not answer.
+
+The gaps are then filled with the median (numbers) or the most common value (categories) of the **training rows only**. `unique_id` is dropped because it only identifies the row.
+
+```{r split-clean}
+library(caret)
+
+y <- factor(df$h1n1_vaccine, levels = c(0, 1), labels = c("No", "Yes"))
+set.seed(42)
+train_idx <- as.vector(createDataPartition(y, p = 0.8, list = FALSE))
+
+tapply(df$h1n1_vaccine, ifelse(is.na(df$has_health_insur), "not answered", df$has_health_insur), mean)
+
+df_clean <- df[, setdiff(names(df), "unique_id")]
+numeric_cols <- setdiff(names(df_clean)[sapply(df_clean, is.numeric)], "h1n1_vaccine")
+categorical_cols <- names(df_clean)[sapply(df_clean, is.character)]
+answered_all <- complete.cases(df_clean)   # respondents with no gaps at all
+
+get_mode <- function(x) {
+  ux <- na.omit(unique(x))
+  ux[which.max(tabulate(match(x, ux)))]
+}
+
+for (col in numeric_cols) {
+  if (mean(is.na(df_clean[[col]][train_idx])) > 0.01) {
+    df_clean[[paste0(col, "_missing")]] <- as.numeric(is.na(df_clean[[col]]))
+  }
+  df_clean[[col]][is.na(df_clean[[col]])] <- median(df_clean[[col]][train_idx], na.rm = TRUE)
+}
+for (col in categorical_cols) {
+  df_clean[[col]][is.na(df_clean[[col]])] <- get_mode(df_clean[[col]][train_idx])
+}
+
+cat("Remaining missing values:", sum(is.na(df_clean)), "\n")
+cat("Numeric columns:", length(numeric_cols), " categorical columns:", length(categorical_cols), "\n")
+```
+
+# 5. Encode Categoricals & Scale Features
+
+`model.matrix` turns each text category into 0/1 columns. Every column is then scaled using the training rows. KNN, Naive Bayes and Logistic Regression are sensitive to scale; tree-based models are not hurt by it, so one scaled set is used for all 6.
+
+```{r encode}
+df_clean[categorical_cols] <- lapply(df_clean[categorical_cols], factor)
+x_raw <- model.matrix(h1n1_vaccine ~ . - 1, data = df_clean)
+cat("Feature count after encoding:", ncol(x_raw), "\n")
+```
+
+# 6. Training and Test Rows
+
+```{r split}
+x_train_raw <- x_raw[train_idx, ]
+x_test_raw  <- x_raw[-train_idx, ]
+y_train <- y[train_idx]
+y_test  <- y[-train_idx]
+
+scaler_center <- colMeans(x_train_raw)
+scaler_scale  <- apply(x_train_raw, 2, sd)
+scaler_scale[scaler_scale == 0] <- 1 # avoid divide-by-zero on constant columns
+
+x_train <- scale(x_train_raw, center = scaler_center, scale = scaler_scale)
+x_test  <- scale(x_test_raw, center = scaler_center, scale = scaler_scale)
+
+cat("Train rows:", nrow(x_train), "\n")
+cat("Test rows: ", nrow(x_test), "\n")
+prop.table(table(y_train))
+```
+
+# 7. Helper: Evaluate
+
+Stores each model's metrics in a shared `results` data frame and its ROC curve in `roc_list`, so section
+14 can build one comparison table and one combined ROC plot instead of repeating that code 6 times.
+
+```{r eval-helper}
+library(pROC)
+
+results <- data.frame(
+  model = character(), accuracy = numeric(), precision = numeric(),
+  recall = numeric(), f1 = numeric(), roc_auc = numeric()
+)
+roc_list <- list()
+
+evaluate_model <- function(name, pred_class, pred_prob) {
+  cm <- table(Predicted = pred_class, Actual = y_test)
+  print(cm)
+
+  tp <- cm["Yes", "Yes"]
+  fp <- cm["Yes", "No"]
+  fn <- cm["No", "Yes"]
+
+  accuracy  <- mean(pred_class == y_test)
+  precision <- tp / (tp + fp)
+  recall    <- tp / (tp + fn)
+  f1        <- 2 * precision * recall / (precision + recall)
+
+  roc_obj <- roc(
+    y_test, pred_prob,
+    levels = c("No", "Yes"), direction = "<", quiet = TRUE
+  )
+  auc_val <- as.numeric(auc(roc_obj))
+
+  cat(sprintf(
+    "%s -> acc: %.3f, prec: %.3f, recall: %.3f, f1: %.3f, auc: %.3f\n",
+    name, accuracy, precision, recall, f1, auc_val
+  ))
+
+  new_row <- list(name, accuracy, precision, recall, f1, auc_val)
+  results[nrow(results) + 1, ] <<- new_row
+  roc_list[[name]] <<- roc_obj
+}
+```
+
+# 8. Logistic Regression
+
+The standard baseline for binary classification — fast, interpretable coefficients.
+
+```{r logreg}
+logreg_fit <- glm(y_train ~ ., data = as.data.frame(x_train), family = binomial)
+
+logreg_prob <- predict(
+  logreg_fit, newdata = as.data.frame(x_test), type = "response"
+)
+logreg_class <- factor(
+  ifelse(logreg_prob > 0.5, "Yes", "No"), levels = c("No", "Yes")
+)
+
+evaluate_model("Logistic Regression", logreg_class, logreg_prob)
+```
+
+# 9. Decision Tree
+
+A single tree of if/else rules — interpretable, and a building block to compare against the ensembles
+below.
+
+```{r dtree}
+library(rpart)
+
+dtree_fit <- rpart(
+  y_train ~ ., data = as.data.frame(x_train),
+  method = "class", control = rpart.control(maxdepth = 8)
+)
+
+dtree_test_df <- as.data.frame(x_test)
+dtree_prob_mat <- predict(dtree_fit, newdata = dtree_test_df, type = "prob")
+dtree_prob <- dtree_prob_mat[, "Yes"]
+dtree_class <- predict(dtree_fit, newdata = dtree_test_df, type = "class")
+
+evaluate_model("Decision Tree", dtree_class, dtree_prob)
+```
+
+# 10. K-Nearest Neighbors (KNN)
+
+Classifies a point by majority vote of its `k` closest neighbors — a completely different approach from
+tree/linear models. `caret::knn3` gives class probabilities needed for ROC-AUC.
+
+```{r knn}
+knn_fit <- knn3(x_train, y_train, k = 15)
+
+knn_prob <- predict(knn_fit, x_test, type = "prob")[, "Yes"]
+knn_class <- predict(knn_fit, x_test, type = "class")
+
+evaluate_model("KNN", knn_class, knn_prob)
+```
+
+# 11. Naive Bayes
+
+A fast probabilistic model assuming features are conditionally independent given the class — rarely true
+in practice, but a cheap, useful baseline.
+
+```{r naive-bayes}
+library(e1071)
+
+nb_fit <- naiveBayes(x_train, y_train)
+
+nb_prob <- predict(nb_fit, x_test, type = "raw")[, "Yes"]
+nb_class <- predict(nb_fit, x_test, type = "class")
+
+evaluate_model("Naive Bayes", nb_class, nb_prob)
+```
+
+# 13. Random Forest
+
+An ensemble of many decision trees trained on random subsets of data/features — usually much stronger
+than a single Decision Tree.
+
+```{r rf}
+library(randomForest)
+
+set.seed(42)
+rf_fit <- randomForest(x_train, y_train, ntree = 200, importance = TRUE)
+
+rf_prob <- predict(rf_fit, x_test, type = "prob")[, "Yes"]
+rf_class <- predict(rf_fit, x_test, type = "class")
+
+evaluate_model("Random Forest", rf_class, rf_prob)
+```
+
+# 14. XGBoost
+
+Builds trees one after another, each correcting the errors of those before it. Deep trees can memorise the training rows, so the depth and learning rate are chosen by 5-fold cross-validation on the training rows.
+
+```{r xgb}
+library(xgboost)
+
+set.seed(0)
+folds <- createFolds(y_train, k = 5)      # the rows held out in each fold
+y_num <- as.numeric(y_train) - 1
+auc_of <- function(actual, prob) as.numeric(auc(roc(actual, prob, levels = c("No", "Yes"), direction = "<", quiet = TRUE)))
+
+# probability for every training row from a model that did not see it
+out_of_fold <- function(fit_predict) {
+  p <- numeric(length(y_train))
+  for (held in folds) p[held] <- fit_predict(-held, held)
+  p
+}
+cv_auc <- function(p) mean(sapply(folds, function(held) auc_of(y_train[held], p[held])))
+
+train_xgb <- function(rows, depth, rate) {
+  xgb.train(params = list(objective = "binary:logistic", max_depth = depth, learning_rate = rate),
+            data = xgb.DMatrix(x_train[rows, ], label = y_num[rows]), nrounds = 200)
+}
+xgb_fold <- function(depth, rate) function(fit, held) predict(train_xgb(fit, depth, rate), x_train[held, ])
+
+grid <- expand.grid(max_depth = c(2, 3, 4, 6), learning_rate = c(0.05, 0.1))
+grid$cv_roc_auc <- mapply(function(d, r) cv_auc(out_of_fold(xgb_fold(d, r))), grid$max_depth, grid$learning_rate)
+grid
+best <- grid[which.max(grid$cv_roc_auc), ]
+
+set.seed(42)
+xgb_fit <- train_xgb(seq_along(y_train), best$max_depth, best$learning_rate)
+
+xgb_prob <- predict(xgb_fit, x_test)
+xgb_class <- factor(ifelse(xgb_prob > 0.5, "Yes", "No"), levels = c("No", "Yes"))
+
+evaluate_model("XGBoost", xgb_class, xgb_prob)
+```
+
+# 15. Model Comparison
+
+**ROC-AUC is the headline measure:** answering "No" for everyone is already 79% accurate, while ROC-AUC shows how well a model ranks vaccinated above unvaccinated respondents.
+
+The model is chosen by `cv_roc_auc`, worked out on the **training rows**. The other columns are the test rows, which are for reporting, not for choosing.
+
+```{r comparison}
+as_df <- function(rows) as.data.frame(x_train[rows, ])
+set.seed(42)
+cv_scores <- c(
+  "Logistic Regression" = cv_auc(out_of_fold(function(fit, held)
+    predict(glm(y_train[fit] ~ ., data = as_df(fit), family = binomial), as_df(held), type = "response"))),
+  "Decision Tree" = cv_auc(out_of_fold(function(fit, held)
+    predict(rpart(y_train[fit] ~ ., data = as_df(fit), method = "class", control = rpart.control(maxdepth = 8)),
+            as_df(held), type = "prob")[, "Yes"])),
+  "KNN" = cv_auc(out_of_fold(function(fit, held)
+    predict(knn3(x_train[fit, ], y_train[fit], k = 15), x_train[held, ], type = "prob")[, "Yes"])),
+  "Naive Bayes" = cv_auc(out_of_fold(function(fit, held)
+    predict(naiveBayes(x_train[fit, ], y_train[fit]), x_train[held, ], type = "raw")[, "Yes"])),
+  "Random Forest" = cv_auc(out_of_fold(function(fit, held)
+    predict(randomForest(x_train[fit, ], y_train[fit], ntree = 200), x_train[held, ], type = "prob")[, "Yes"])),
+  "XGBoost" = best$cv_roc_auc
+)
+
+results$cv_roc_auc <- cv_scores[results$model]
+results <- results[order(-results$cv_roc_auc), ]
+results
+```
+
+## 15.1 Metric Comparison Bar Chart
+
+```{r comparison-plot}
+metric_cols <- c("accuracy", "precision", "recall", "f1", "roc_auc")
+metrics_matrix <- t(as.matrix(results[, metric_cols]))
+colnames(metrics_matrix) <- results$model
+
+par(mar = c(9, 4, 3, 1))   # room for the model names
+
+barplot(
+  metrics_matrix, beside = TRUE, ylim = c(0, 1),
+  col = rainbow(5), las = 2, cex.names = 0.7,
+  legend.text = rownames(metrics_matrix),
+  args.legend = list(x = "bottomright", cex = 0.6),
+  main = "Model Comparison Across Metrics"
+)
+```
+
+## 15.2 ROC Curves
+
+A curve closer to the top-left corner (further from the diagonal "random guess" line) means a better
+model across all classification thresholds.
+
+```{r roc-plot}
+roc_list <- roc_list[results$model]   # same order as the legend
+plot(roc_list[[1]], col = 1, main = "ROC Curves — All Models")
+for (i in seq_along(roc_list)[-1]) {
+  plot(roc_list[[i]], col = i, add = TRUE)
+}
+legend(
+  "bottomright",
+  legend = paste0(results$model, " (AUC=", round(results$roc_auc, 3), ")"),
+  col = seq_along(roc_list), lwd = 2, cex = 0.6
+)
+```
+
+# 16. Feature Importance (Best Tree-Based Model)
+
+Shows which survey questions and demographics the model relies on. It does not show what causes people to get vaccinated.
+
+```{r xgb-importance}
+xgb_importance <- xgb.importance(model = xgb_fit)
+xgb.plot.importance(
+  xgb_importance[1:15, ],
+  main = "XGBoost — Top 15 Feature Importances"
+)
+```
+
+# 17. Choose the Decision Threshold
+
+A model gives a probability; the threshold turns it into yes or no. At the default of 0.5 about half of the vaccinated are missed.
+
+To choose a better one **without using the test rows**, each training row is scored by a model that did not see it, and the threshold with the best F1 is kept.
+
+```{r threshold-scan}
+train_prob <- out_of_fold(xgb_fold(best$max_depth, best$learning_rate))
+
+scores_at <- function(t, actual, prob) {
+  flagged <- prob >= t
+  tp <- sum(flagged & actual == "Yes")
+  precision <- tp / max(sum(flagged), 1)
+  recall <- tp / sum(actual == "Yes")
+  data.frame(threshold = t, precision = precision, recall = recall,
+             f1 = if (tp == 0) 0 else 2 * precision * recall / (precision + recall))
+}
+
+threshold_results <- do.call(rbind, lapply(seq(0.1, 0.85, by = 0.05), scores_at, actual = y_train, prob = train_prob))
+threshold_results
+best_threshold <- round(threshold_results$threshold[which.max(threshold_results$f1)], 2)
+cat("Chosen threshold:", best_threshold, "\n")
+```
+
+```{r threshold-plot}
+plot(threshold_results$threshold, threshold_results$precision, type = "b", col = "steelblue", ylim = c(0, 1),
+     xlab = "Threshold", ylab = "Score", main = "XGBoost on training rows: precision, recall and F1")
+lines(threshold_results$threshold, threshold_results$recall, type = "b", col = "darkorange")
+lines(threshold_results$threshold, threshold_results$f1, type = "b", col = "seagreen")
+abline(v = c(0.5, best_threshold), lty = c(2, 3))
+legend("bottomleft", legend = c("Precision", "Recall", "F1", "Default (0.5)", "Chosen"),
+       col = c("steelblue", "darkorange", "seagreen", "black", "black"), lty = c(1, 1, 1, 2, 3), cex = 0.7)
+```
+
+# 18. Check the Threshold on the Test Rows
+
+The test rows had no say in the choice.
+
+```{r threshold-compare}
+do.call(rbind, lapply(c(0.5, best_threshold), scores_at, actual = y_test, prob = xgb_prob))
+for (t in c(0.5, best_threshold)) {
+  pred_t <- factor(ifelse(xgb_prob >= t, "Yes", "No"), levels = c("No", "Yes"))
+  cat("--- Threshold =", t, "---\n")
+  print(table(Predicted = pred_t, Actual = y_test))
+}
+```
+
+## 18.1 Can the Percentage Be Taken at Face Value?
+
+The first table groups test respondents by the model's score and compares it with the share actually vaccinated. The second figure measures the model only on test respondents who **answered every question**.
+
+```{r calibration}
+band <- cut(xgb_prob, c(0, 0.1, 0.25, 0.5, 0.75, 1))
+data.frame(people = as.vector(table(band)),
+           model_score = round(as.vector(tapply(xgb_prob, band, mean)), 2),
+           share_vaccinated = round(as.vector(tapply(y_test == "Yes", band, mean)), 2),
+           row.names = levels(band))
+
+answered <- answered_all[-train_idx]
+cat("Answered everything:", sum(answered), "of", length(answered), "test respondents, ROC AUC",
+    round(auc_of(y_test[answered], xgb_prob[answered]), 3), "\n")
+```
+
+# 19. Save the Model
+
+Saves the XGBoost model with what is needed to prepare a new row for it.
+
+```{r save-models}
+xgb.save(xgb_fit, "xgb_model.json")
+saveRDS(list(columns = colnames(x_raw), center = scaler_center, scale = scaler_scale,
+             threshold = best_threshold), "model_info.rds")
+
+cat("Model and preparation details saved.\n")
+```

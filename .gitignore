@@ -1,0 +1,15 @@
+# kept in its own repository
+Happiness-ML-Dashboard/
+
+# editor and R session files
+.vscode/
+.RData
+.Rhistory
+.Rproj.user/
+
+# knitted output
+*.html
+
+# old saved models from before the analyses were revised
+Taxifare Prediction/lm_model.rds
+Taxifare Prediction/xgb_model.bin

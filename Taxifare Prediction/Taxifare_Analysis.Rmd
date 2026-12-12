@@ -1,0 +1,365 @@
+---
+title: "Taxifare Prediction"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+# 1. Load Data
+
+```{r load-data}
+df <- read.csv("TaxiFare.csv")
+str(df)
+```
+
+# 2. Structure & Summary
+
+```{r summary}
+summary(df)
+```
+
+# 3. Missing Values
+
+```{r missing}
+colSums(is.na(df))
+```
+
+No missing values — good. But `summary()` above flags several **data quality problems** we'll need to fix before modeling:
+
+- `amount`: minimum is **-5.00** (a fare can't be negative)
+- `longitude_of_pickup` / `longitude_of_dropoff`: max is around **40.78**, but valid NYC longitudes are near **-74** — some rows have swapped or corrupted coordinates
+- `latitude_of_dropoff`: max is **401.08**, way outside any valid latitude (-90 to 90)
+- `no_of_passenger`: minimum is **0** — a trip with 0 passengers doesn't make sense
+
+# 4. Target Variable: `amount`
+
+```{r target-dist}
+hist(df$amount,
+     breaks = 100,
+     main = "Fare Amount Distribution",
+     xlab = "Amount")
+summary(df$amount)
+```
+
+# 5. Passenger Count
+
+```{r passengers}
+table(df$no_of_passenger)
+```
+
+# 6. Data Cleaning
+
+Based on the issues found in section 3, we filter down to plausible NYC trips:
+
+```{r clean}
+# NYC bounding box (roughly) - drop rows outside it
+nyc_bounds <- list(lon = c(-74.3, -73.7), lat = c(40.5, 40.9))
+
+lon_ok_pickup  <- df$longitude_of_pickup  >= nyc_bounds$lon[1] &
+  df$longitude_of_pickup  <= nyc_bounds$lon[2]
+lon_ok_dropoff <- df$longitude_of_dropoff >= nyc_bounds$lon[1] &
+  df$longitude_of_dropoff <= nyc_bounds$lon[2]
+lat_ok_pickup  <- df$latitude_of_pickup   >= nyc_bounds$lat[1] &
+  df$latitude_of_pickup   <= nyc_bounds$lat[2]
+lat_ok_dropoff <- df$latitude_of_dropoff  >= nyc_bounds$lat[1] &
+  df$latitude_of_dropoff  <= nyc_bounds$lat[2]
+
+df_clean <- subset(
+  df,
+  amount > 0 &
+    no_of_passenger >= 1 & no_of_passenger <= 6 &
+    lon_ok_pickup & lon_ok_dropoff & lat_ok_pickup & lat_ok_dropoff
+)
+
+cat("Rows before cleaning:", nrow(df), "\n")
+cat("Rows after cleaning: ", nrow(df_clean), "\n")
+summary(df_clean$amount)
+```
+
+# 7. Feature Engineering
+
+## 7.1 Trip Distance (Haversine)
+
+Straight-line distance between pickup and dropoff is usually the single strongest predictor of fare, so we compute it in kilometers.
+
+```{r distance}
+haversine_km <- function(lon1, lat1, lon2, lat2) {
+  r <- 6371 # Earth radius in km
+  to_rad <- function(deg) deg * pi / 180
+
+  dlat <- to_rad(lat2 - lat1)
+  dlon <- to_rad(lon2 - lon1)
+
+  a <- sin(dlat / 2)^2 +
+    cos(to_rad(lat1)) * cos(to_rad(lat2)) * sin(dlon / 2)^2
+  c <- 2 * asin(pmin(1, sqrt(a)))
+
+  r * c
+}
+
+df_clean$distance_km <- haversine_km(
+  df_clean$longitude_of_pickup, df_clean$latitude_of_pickup,
+  df_clean$longitude_of_dropoff, df_clean$latitude_of_dropoff
+)
+
+summary(df_clean$distance_km)
+hist(df_clean$distance_km,
+     breaks = 100,
+     main = "Trip Distance Distribution",
+     xlab = "Distance (km)")
+```
+
+Some trips will have 0 km distance (pickup = dropoff) — worth a quick check before deciding whether to drop them:
+
+```{r zero-distance}
+sum(df_clean$distance_km == 0)
+```
+
+## 7.2 Datetime Features
+
+`date_time_of_pickup` is a string: parse it and pull out the hour, day of week, month and year, since fares vary with all of these.
+
+The timestamps are in **UTC**, so they are converted to **New York time**. Without this the hour is four or five hours out, and late-evening trips land on the wrong day.
+
+```{r datetime}
+pickup <- as.POSIXct(df_clean$date_time_of_pickup, format = "%Y-%m-%d %H:%M:%S", tz = "UTC")
+in_new_york <- function(part) format(pickup, part, tz = "America/New_York")
+
+df_clean$pickup_hour  <- as.integer(in_new_york("%H"))
+df_clean$pickup_wday  <- in_new_york("%A")
+df_clean$pickup_month <- as.integer(in_new_york("%m"))
+df_clean$pickup_year  <- as.integer(in_new_york("%Y"))
+
+table(df_clean$pickup_hour)
+table(df_clean$pickup_wday)
+table(df_clean$pickup_year)
+```
+
+## 7.3 Sanity Check: Fare vs. Distance
+
+```{r fare-vs-distance}
+plot(df_clean$distance_km, df_clean$amount,
+     xlim = c(0, 50), ylim = c(0, 100),
+     main = "Fare vs. Distance", xlab = "Distance (km)", ylab = "Fare ($)",
+     pch = ".")
+```
+
+The flat horizontal lines on trips of about 20 km are most likely fixed airport fares, which distance alone cannot explain.
+
+Trips with 0 km distance are likely data errors or cancelled rides, so they are dropped.
+
+```{r drop-zero-distance}
+df_clean <- subset(df_clean, distance_km > 0)
+nrow(df_clean)
+```
+
+# 8. Train/Test Split & Baseline Model
+
+## 8.1 Prepare Modeling Data
+
+Convert `pickup_wday` to a factor and select the columns we'll actually model with.
+
+```{r model-data}
+df_model <- df_clean
+df_model$pickup_wday <- factor(df_model$pickup_wday)
+
+model_cols <- c(
+  "amount", "distance_km", "no_of_passenger",
+  "pickup_hour", "pickup_wday", "pickup_month", "pickup_year"
+)
+df_model <- df_model[, model_cols]
+str(df_model)
+```
+
+## 8.2 Train/Test Split (80/20)
+
+```{r split}
+set.seed(42)
+n <- nrow(df_model)
+train_idx <- sample(seq_len(n), size = 0.8 * n)
+
+train <- df_model[train_idx, ]
+test  <- df_model[-train_idx, ]
+
+cat("Train rows:", nrow(train), "\n")
+cat("Test rows: ", nrow(test), "\n")
+```
+
+## 8.3 Baseline: Linear Regression
+
+```{r lm-baseline}
+lm_fit <- lm(amount ~ ., data = train)
+summary(lm_fit)
+```
+
+## 8.4 Evaluate on Test Set
+
+```{r lm-eval}
+preds <- predict(lm_fit, newdata = test)
+
+rmse <- sqrt(mean((test$amount - preds)^2))
+mae  <- mean(abs(test$amount - preds))
+
+cat("RMSE:", round(rmse, 3), "\n")
+cat("MAE: ", round(mae, 3), "\n")
+```
+
+# 9. Random Forest
+
+Random forest can capture non-linear effects (e.g. short vs. long trips having different $/km rates) that linear regression misses.
+
+```{r rf-fit}
+library(randomForest)
+
+set.seed(42)
+rf_fit <- randomForest(
+  amount ~ .,
+  data = train,
+  ntree = 100,
+  importance = TRUE
+)
+
+rf_fit
+```
+
+## 9.1 Evaluate on Test Set
+
+```{r rf-eval}
+rf_preds <- predict(rf_fit, newdata = test)
+
+rf_rmse <- sqrt(mean((test$amount - rf_preds)^2))
+rf_mae  <- mean(abs(test$amount - rf_preds))
+
+cat("RF RMSE:", round(rf_rmse, 3), "\n")
+cat("RF MAE: ", round(rf_mae, 3), "\n")
+```
+
+## 9.2 Feature Importance
+
+```{r rf-importance}
+importance(rf_fit)
+varImpPlot(rf_fit, main = "Random Forest Feature Importance")
+```
+
+# 10. XGBoost
+
+Random forest averages many independently-built trees. XGBoost instead builds trees sequentially, where each new tree focuses on correcting the errors of the previous ones — this often does a little better on tabular data, though here it and random forest come out close.
+
+## 10.1 Prepare Matrix Data
+
+XGBoost needs a numeric matrix, so `model.matrix()` turns `pickup_wday` into 0/1 columns.
+
+It stops adding trees when the error on a **validation set** stops improving. That set is taken out of the training rows, so the test rows play no part in any training decision.
+
+```{r xgb-prep}
+library(xgboost)
+
+train_matrix <- model.matrix(amount ~ . - 1, data = train)
+test_matrix  <- model.matrix(amount ~ . - 1, data = test)
+
+set.seed(42)
+val_idx <- sample(nrow(train_matrix), size = 0.15 * nrow(train_matrix))
+
+dfit <- xgb.DMatrix(train_matrix[-val_idx, ], label = train$amount[-val_idx])
+dval <- xgb.DMatrix(train_matrix[val_idx, ], label = train$amount[val_idx])
+```
+
+## 10.2 Train
+
+```{r xgb-fit}
+xgb_params <- list(objective = "reg:squarederror", max_depth = 6, learning_rate = 0.1, eval_metric = "rmse")
+
+set.seed(42)
+xgb_fit <- xgb.train(
+  params = xgb_params, data = dfit, nrounds = 500,
+  evals = list(validation = dval), early_stopping_rounds = 15, print_every_n = 25
+)
+best_rounds <- attributes(xgb_fit)$early_stop$best_iteration
+cat("Trees used:", best_rounds, "\n")
+```
+
+## 10.3 Evaluate on Test Set
+
+```{r xgb-eval}
+xgb_preds <- predict(xgb_fit, test_matrix)
+
+xgb_rmse <- sqrt(mean((test$amount - xgb_preds)^2))
+xgb_mae  <- mean(abs(test$amount - xgb_preds))
+
+cat("XGB RMSE:", round(xgb_rmse, 3), "\n")
+cat("XGB MAE: ", round(xgb_mae, 3), "\n")
+```
+
+## 10.4 Feature Importance
+
+```{r xgb-importance}
+xgb_importance <- xgb.importance(model = xgb_fit)
+xgb_importance
+xgb.plot.importance(xgb_importance, main = "XGBoost Feature Importance")
+```
+
+# 11. Model Comparison
+
+```{r comparison}
+r_squared <- function(p) 1 - sum((test$amount - p)^2) / sum((test$amount - mean(test$amount))^2)
+
+results <- data.frame(
+  model = c("Linear Regression", "Random Forest", "XGBoost"),
+  RMSE  = c(rmse, rf_rmse, xgb_rmse),
+  MAE   = c(mae, rf_mae, xgb_mae),
+  R2    = c(r_squared(preds), r_squared(rf_preds), r_squared(xgb_preds))
+)
+results
+```
+
+**Is the ranking just luck of one split?** The same comparison on five different splits of all the cleaned rows. The folds run in parallel to save time.
+
+```{r five-folds}
+library(parallel)
+
+set.seed(42)
+fold <- sample(rep(1:5, length.out = nrow(df_model)))
+
+score_fold <- function(k) {
+  library(randomForest); library(xgboost)
+  tr <- df_model[fold != k, ]; te <- df_model[fold == k, ]
+  score <- function(p) c(RMSE = sqrt(mean((te$amount - p)^2)), MAE = mean(abs(te$amount - p)))
+
+  set.seed(42)
+  linear <- predict(lm(amount ~ ., data = tr), te)
+  forest <- predict(randomForest(amount ~ ., data = tr, ntree = 100), te)
+  booster <- xgb.train(params = c(xgb_params, nthread = 2),
+                       data = xgb.DMatrix(model.matrix(amount ~ . - 1, tr), label = tr$amount), nrounds = best_rounds)
+  boosted <- predict(booster, model.matrix(amount ~ . - 1, te))
+
+  rbind("Linear Regression" = score(linear), "Random Forest" = score(forest), "XGBoost" = score(boosted))
+}
+
+cl <- makeCluster(min(5, detectCores() - 1))
+environment(score_fold) <- globalenv()   # send the workers only what is listed here
+clusterExport(cl, c("df_model", "fold", "xgb_params", "best_rounds"), envir = environment())
+scores <- parLapply(cl, 1:5, score_fold)
+stopCluster(cl)
+
+round(Reduce(`+`, scores) / length(scores), 3)
+```
+
+# 12. Save the Best Model
+
+Saves the XGBoost model and the column order it expects.
+
+```{r save-models}
+xgb.save(xgb_fit, "xgb_model.json")
+saveRDS(colnames(train_matrix), "feature_columns.rds")
+
+cat("Model and column order saved.\n")
+```
+
+To reload later without retraining:
+
+```{r reload-example, eval=FALSE}
+xgb_fit <- xgb.load("xgb_model.json")
+columns <- readRDS("feature_columns.rds")
+```
