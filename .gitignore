@@ -9,7 +9,3 @@ Happiness-ML-Dashboard/
 
 # knitted output
 *.html
-
-# old saved models from before the analyses were revised
-Taxifare Prediction/lm_model.rds
-Taxifare Prediction/xgb_model.bin
