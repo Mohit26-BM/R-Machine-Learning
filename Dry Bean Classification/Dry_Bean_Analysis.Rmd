@@ -1,0 +1,234 @@
+---
+title: "Which Bean Is It?"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+```
+
+# Goal
+
+Tell **seven types of dry bean** apart from measurements of a photograph of each bean: its size and shape. Sorting seed by eye is slow, and mixed lots sell for less.
+
+**Data:** *Dry Bean Dataset* (2020), UCI Machine Learning Repository, <https://doi.org/10.24432/C50S4B>, licensed CC BY 4.0. Introduced by Koklu, M. and Ozkan, I. A. (2020), *Computers and Electronics in Agriculture*. 13,611 beans, 16 measurements each.
+
+# 1. Load and Check
+
+```{r load}
+source("models.R")
+raw <- read.csv("dry_beans.csv")
+d <- load_data()
+cat("Rows:", nrow(raw), "  exact duplicates removed:", nrow(raw) - nrow(d), "  missing values:", sum(is.na(raw)), "\n")
+table(d$Class)
+str(d)
+```
+
+The file is sorted by bean type, so it is never split by position: every split below is shuffled, with each type in the same proportion.
+
+# 2. Explore
+
+```{r sizes}
+par(mfrow = c(1, 2), mar = c(7, 4, 3, 1))
+boxplot(Area ~ Class, data = d, las = 2, xlab = "", main = "Size", col = "gray85", outline = FALSE)
+boxplot(AspectRation ~ Class, data = d, las = 2, xlab = "", ylab = "Length / width", main = "Shape", col = "gray85", outline = FALSE)
+```
+
+Bombay beans are far larger than the rest. Others differ mainly in shape, and some overlap a lot.
+
+## 2.1 Many Measurements Say the Same Thing
+
+```{r redundancy}
+r <- cor(features_of(d))
+pairs <- which(abs(r) > 0.95 & upper.tri(r), arr.ind = TRUE)
+cat("Pairs of measurements with correlation above 0.95:", nrow(pairs), "\n")
+
+parts <- prcomp(features_of(d), center = TRUE, scale. = TRUE)
+explained <- cumsum(parts$sdev^2) / sum(parts$sdev^2)
+round(explained[1:8], 3)
+```
+
+A few **principal components** (combinations of the measurements) carry almost all the variation.
+
+```{r projection}
+set.seed(1)
+shown <- sample(nrow(d), 3000)
+colours <- hcl.colors(nlevels(d$Class), "Dark 3")
+discriminant <- lda(scale(features_of(d)), d$Class)
+where <- predict(discriminant)$x
+par(mfrow = c(1, 2), mar = c(4, 4, 3, 1))
+plot(parts$x[shown, 1:2], col = colours[d$Class[shown]], pch = 16, cex = 0.5, main = "PCA: largest variation")
+plot(where[shown, 1:2], col = colours[d$Class[shown]], pch = 16, cex = 0.5, main = "LDA: best separation")
+legend("topright", levels(d$Class), col = colours, pch = 16, cex = 0.7)
+```
+
+These pictures are only for looking. The models below work out any scaling from their training rows alone.
+
+# 3. Choosing and Testing
+
+* **20% of the beans are set aside** as the test set, used once at the end.
+* Each method's settings are chosen by **five-fold cross-validation** on the other 80%.
+* The method is also chosen by cross-validation, not by the test scores.
+
+```{r split}
+test_rows <- stratified_folds(d$Class, 5, seed = 42) == 1
+train <- d[!test_rows, ]
+test <- d[test_rows, ]
+cat("Training beans:", nrow(train), "  test beans:", nrow(test), "\n")
+```
+
+```{r cross-validation}
+library(parallel)
+
+fold <- stratified_folds(train$Class, 5, seed = 7)
+jobs <- do.call(rbind, lapply(names(MODELS), function(name)
+  expand.grid(model = name, setting = seq_len(nrow(MODELS[[name]]$grid)), fold = 1:5, stringsAsFactors = FALSE)))
+
+run_job <- function(j) {
+  m <- MODELS[[jobs$model[j]]]
+  held <- fold == jobs$fold[j]
+  predicted <- m$fit(train[!held, ], m$grid[jobs$setting[j], , drop = FALSE])(train[held, ])
+  c(accuracy = accuracy(train$Class[held], predicted), macro_f1 = macro_f1(train$Class[held], predicted))
+}
+
+cl <- makeCluster(max(1, min(10, detectCores() - 2)))
+here <- getwd()
+clusterExport(cl, "here", envir = environment())
+invisible(clusterEvalQ(cl, { setwd(here); source("models.R") }))
+clusterExport(cl, c("train", "fold", "jobs"), envir = environment())
+environment(run_job) <- globalenv()
+jobs <- cbind(jobs, do.call(rbind, parLapplyLB(cl, seq_len(nrow(jobs)), run_job)))
+stopCluster(cl)
+
+by_setting <- aggregate(cbind(accuracy, macro_f1) ~ model + setting, data = jobs, FUN = mean)
+chosen <- lapply(names(MODELS), function(name) {
+  rows <- by_setting[by_setting$model == name, ]
+  rows[which.max(rows$accuracy), ]
+})
+names(chosen) <- names(MODELS)
+settings_of <- function(name) MODELS[[name]]$grid[chosen[[name]]$setting, , drop = FALSE]
+for (name in names(MODELS)[-(1:2)]) {
+  s <- settings_of(name)
+  cat(name, ":", paste(names(s), "=", unlist(s), collapse = ", "), "\n")
+}
+```
+
+# 4. Results
+
+```{r results}
+fitted_models <- lapply(names(MODELS), function(name) MODELS[[name]]$fit(train, settings_of(name)))
+names(fitted_models) <- names(MODELS)
+predicted <- lapply(fitted_models, function(model) model(test))
+
+results <- data.frame(
+  model = names(MODELS),
+  cv_accuracy = sapply(chosen, function(x) x$accuracy),
+  test_accuracy = sapply(predicted, function(p) accuracy(test$Class, p)),
+  test_macro_f1 = sapply(predicted, function(p) macro_f1(test$Class, p)),
+  row.names = NULL
+)
+results <- results[order(-results$cv_accuracy), ]
+results[, -1] <- round(results[, -1], 4)
+print(results, row.names = FALSE)
+best <- results$model[1]
+cat("Chosen by cross-validation:", best, "\n")
+```
+
+`macro_f1` averages the score of each bean type, so the rare types count as much as the common ones.
+
+```{r results-plot}
+par(mar = c(4, 13, 3, 1))
+shown <- results[results$test_accuracy > 0.5, ]
+plot(rev(shown$test_accuracy), seq_len(nrow(shown)), pch = 16, cex = 1.5, col = "steelblue", yaxt = "n",
+     xlab = "Test accuracy", ylab = "", main = "Models on unseen beans")
+axis(2, seq_len(nrow(shown)), rev(shown$model), las = 1)
+grid(ny = NA)
+```
+
+```{r uncertainty}
+n_test <- nrow(test)
+top <- max(results$test_accuracy)
+cat("A 95% range for an accuracy of", round(top, 3), "on", n_test, "beans is about +/-",
+    round(1.96 * sqrt(top * (1 - top) / n_test), 3), "\n")
+```
+
+Differences between models that are smaller than this range could easily come from which beans landed in the test set.
+
+# 5. Where the Mistakes Are
+
+```{r confusion}
+answer <- predicted[[best]]
+confusion <- table(actual = test$Class, predicted = answer)
+confusion
+
+per_type <- data.frame(beans = as.vector(table(test$Class)),
+                       found = round(diag(confusion) / rowSums(confusion), 3),
+                       right_when_named = round(diag(confusion) / colSums(confusion), 3))
+per_type
+```
+
+```{r mistakes}
+wrong <- confusion
+diag(wrong) <- 0
+mixed <- wrong + t(wrong)
+worst <- which(mixed == max(mixed), arr.ind = TRUE)[1, ]
+cat("Most often confused:", levels(test$Class)[worst[1]], "and", levels(test$Class)[worst[2]], "-",
+    mixed[worst[1], worst[2]], "of", sum(wrong), "mistakes\n")
+```
+
+# 6. Send the Doubtful Beans to a Person
+
+A sorter need not answer for every bean. The model also gives a probability; below a chosen level, the bean is set aside to be checked by hand.
+
+Here the answer is the type with the highest probability. For a support vector machine this can differ slightly from its usual answer, so the first row below need not equal the accuracy above exactly.
+
+```{r doubtful}
+with_probability <- if (best == "Support vector machine") {
+  fit_svm(train, settings_of(best), with_probability = TRUE)
+} else fitted_models[[best]]
+p <- with_probability(test, probability = TRUE)
+confidence <- apply(p, 1, max)
+by_probability <- factor(colnames(p)[max.col(p)], levels = levels(test$Class))
+
+do.call(rbind, lapply(c(0, 0.6, 0.8, 0.9, 0.95, 0.99), function(level) {
+  sure <- confidence >= level
+  data.frame(minimum_probability = level, share_answered = round(mean(sure), 3),
+             accuracy_on_those = round(accuracy(test$Class[sure], by_probability[sure]), 4))
+}))
+```
+
+# 7. How Many Measurements Are Needed?
+
+The chosen method again, given only the first few principal components, worked out from the training beans.
+
+```{r components}
+components <- prcomp(features_of(train), center = TRUE, scale. = TRUE)
+reduced <- function(part, k) {
+  x <- predict(components, features_of(part))[, 1:k, drop = FALSE]
+  data.frame(x, Class = part$Class)
+}
+do.call(rbind, lapply(c(2, 4, 6, 8, 16), function(k) {
+  model <- MODELS[[best]]$fit(reduced(train, k), settings_of(best))
+  data.frame(components = k, test_accuracy = round(accuracy(test$Class, model(reduced(test, k))), 4))
+}))
+```
+
+# 8. Save the Model
+
+The chosen method is fitted on all the beans, with the settings found above.
+
+```{r save}
+final <- if (best == "Support vector machine") {
+  fit_svm(d, settings_of(best), with_probability = TRUE)
+} else MODELS[[best]]$fit(d, settings_of(best))
+ranges <- sapply(as.data.frame(features_of(d)), range)
+saveRDS(list(name = best, predict = final, ranges = ranges), "bean_model.rds")
+cat("Saved:", best, "\n")
+```
+
+# 9. Limits
+
+* All beans were photographed with one set-up. A different camera, distance or lighting would change the measurements, so the model would need retraining.
+* Only these seven types exist to it. A stone, a broken bean or another variety would still be given one of the seven names.
+* The data does not say which beans came from the same photograph or seed lot, so performance on a new lot may be lower.
+* Colour is not among the measurements.

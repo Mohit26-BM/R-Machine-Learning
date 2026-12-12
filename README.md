@@ -8,6 +8,7 @@ Machine learning projects written as R Markdown analyses. All are learning proje
 | [H1N1 Vaccine Uptake](Vaccine%20Prediction) | Did a survey respondent get the H1N1 vaccine? | XGBoost, ROC AUC 0.863 |
 | [Concrete Strength](Concrete%20Strength%20Prediction) | How strong will this concrete mix be? | XGBoost, typical error 3.7 MPa on unseen mixes |
 | [Bank Marketing](Bank%20Marketing) | Which clients should the bank call first? | Top fifth of the list reaches 34% of subscribers |
+| [Dry Bean Classification](Dry%20Bean%20Classification) | Which of seven types is this bean? | Support vector machine, 92.7% accuracy |
 
 Each folder has its data, the analysis, the saved model and a README with the method and limits.
 
