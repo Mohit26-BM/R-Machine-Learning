@@ -4,6 +4,8 @@ Estimates the fare of a New York taxi trip from where it starts and ends, when i
 
 A Python version is in [Python_Machine_Learning](https://github.com/Mohit26-BM/Python_Machine_Learning).
 
+**[See the full report with code, results and charts](Taxifare_Analysis.md)**
+
 ## Result
 
 | Model | RMSE ($) | MAE ($) | R² | RMSE, five splits | MAE, five splits |

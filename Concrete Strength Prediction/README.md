@@ -2,6 +2,8 @@
 
 Estimates the compressive strength of concrete from the amounts in the mix and its age, before any sample is crushed. A learning project, not for structural design.
 
+**[See the full report with code, results and charts](Concrete_Strength_Analysis.md)**
+
 ## Result
 
 Error on **mixes the model has never seen**, from five-fold cross-validation repeated five times:
