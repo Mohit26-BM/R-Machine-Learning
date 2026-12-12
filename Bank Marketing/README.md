@@ -2,6 +2,8 @@
 
 A bank phoned clients to sell a term deposit. This project ranks clients **before the call**, so that a limited number of calls reaches more of those who will say yes. A learning project.
 
+**[See the full report with code, results and charts](Bank_Marketing_Analysis.md)**
+
 ## Result
 
 On the newest 20% of clients, using a model trained on the earlier ones:

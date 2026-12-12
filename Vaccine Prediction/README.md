@@ -4,6 +4,8 @@ Estimates whether a survey respondent got the H1N1 (2009 pandemic) vaccine from 
 
 A Python version with a web app is in [Python_Machine_Learning](https://github.com/Mohit26-BM/Python_Machine_Learning).
 
+**[See the full report with code, results and charts](Vaccine_Prediction_Analysis.md)**
+
 ## Result
 
 About 21% of respondents were vaccinated, so answering "no" for everyone is already 79% accurate. Models are chosen by 5-fold cross-validation on the training rows; the other columns are from 5,340 test respondents.
