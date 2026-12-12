@@ -1,0 +1,240 @@
+---
+title: "Who Should the Bank Call?"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+```
+
+# Goal
+
+A Portuguese bank phoned clients to sell a term deposit. Most said no. **Before a call is made**, can the clients most likely to say yes be put at the top of the list, so a limited number of calls reaches more of them?
+
+**Data:** Moro, S., Rita, P. and Cortez, P. (2014), *Bank Marketing*, UCI Machine Learning Repository, <https://doi.org/10.24432/C5K306>, licensed CC BY 4.0. 45,211 rows, one per client contacted, **in date order** from May 2008 to November 2010.
+
+# 1. Load and Check
+
+```{r load}
+source("models.R")
+d <- load_data()
+n <- nrow(d)
+str(d)
+cat("Missing values:", sum(is.na(d)), "  duplicate rows:", sum(duplicated(d)), "\n")
+cat("Share who subscribed:", round(mean(d$y), 3), "\n")
+```
+
+Some fields use the word `unknown`, which is kept as its own category.
+
+# 2. The Success Rate Changes Hugely Over Time
+
+```{r drift}
+tenth <- ceiling(10 * seq_len(n) / n)
+rate <- tapply(d$y, tenth, mean)
+barplot(rate, names.arg = paste0(seq(0, 90, 10), "-", seq(10, 100, 10), "%"), col = "steelblue",
+        las = 2, cex.names = 0.8, ylab = "Share who said yes",
+        main = "Success rate, oldest rows to newest")
+round(rate, 3)
+```
+
+The newest clients say yes many times more often than the oldest. The mix of clients changed, and probably the economy and the way the bank chose whom to call.
+
+This decides how the work has to be tested. **Shuffling the rows would let a model learn from the future.** So:
+
+* **Newest 20%** of rows: the test set, used once, at the end.
+* Model choice: train on the oldest 40%, check on the next 10%; then 50%, 60% and 70%.
+* Settings inside each model are chosen on the newest part of its own training rows.
+
+```{r plan}
+position <- seq_len(n) / n
+periods <- list(
+  validate_1 = list(train = position <= 0.4, test = position > 0.4 & position <= 0.5),
+  validate_2 = list(train = position <= 0.5, test = position > 0.5 & position <= 0.6),
+  validate_3 = list(train = position <= 0.6, test = position > 0.6 & position <= 0.7),
+  validate_4 = list(train = position <= 0.7, test = position > 0.7 & position <= 0.8),
+  final      = list(train = position <= 0.8, test = position > 0.8)
+)
+```
+
+# 3. What Is Left Out: the Length of the Call
+
+`duration`, the length of the call, is in the data and predicts very well, because people who agree stay on the phone. **It is not known before the call**, so it cannot help decide whom to call.
+
+```{r duration}
+boxplot(duration ~ y, data = d, outline = FALSE, names = c("No", "Yes"),
+        xlab = "Subscribed", ylab = "Call length (seconds)", col = "gray85")
+```
+
+# 4. Who Says Yes
+
+```{r groups}
+rate_by <- function(x) {
+  t <- data.frame(clients = as.vector(table(x)), share_yes = round(as.vector(tapply(d$y, x, mean)), 3),
+                  row.names = names(table(x)))
+  t[order(-t$share_yes), ]
+}
+rate_by(d$poutcome)
+rate_by(d$job)
+rate_by(cut(d$age, c(17, 25, 35, 45, 55, 65, 100)))
+```
+
+These are averages over the whole period, so they mix in the changes over time.
+
+# 5. Comparing the Models
+
+```{r models}
+library(parallel)
+
+jobs <- expand.grid(model = names(MODELS), period = names(periods), stringsAsFactors = FALSE)
+
+run_job <- function(j) {
+  p <- periods[[jobs$period[j]]]
+  predicted <- MODELS[[jobs$model[j]]](d[p$train, ])(d[p$test, ])
+  list(model = jobs$model[j], period = jobs$period[j], predicted = predicted,
+       auc = auc(d$y[p$test], predicted), top20 = found_in_top(d$y[p$test], predicted))
+}
+
+cl <- makeCluster(max(1, min(10, detectCores() - 2)))
+here <- getwd()
+clusterExport(cl, "here", envir = environment())
+invisible(clusterEvalQ(cl, { setwd(here); source("models.R") }))
+clusterExport(cl, c("d", "periods", "jobs"), envir = environment())
+environment(run_job) <- globalenv()
+runs <- parLapplyLB(cl, seq_len(nrow(jobs)), run_job)
+stopCluster(cl)
+
+scores <- do.call(rbind, lapply(runs, function(r) as.data.frame(r[c("model", "period", "auc", "top20")])))
+```
+
+```{r comparison}
+validation <- scores[scores$period != "final", ]
+final <- scores[scores$period == "final", ]
+results <- data.frame(model = names(MODELS))
+results$validation_auc <- as.vector(tapply(validation$auc, validation$model, mean)[results$model])
+results$validation_top20 <- as.vector(tapply(validation$top20, validation$model, mean)[results$model])
+results$test_auc <- final$auc[match(results$model, final$model)]
+results$test_top20 <- final$top20[match(results$model, final$model)]
+results <- results[order(-results$validation_auc), ]
+results[, -1] <- round(results[, -1], 3)
+print(results, row.names = FALSE)
+
+best <- results$model[1]
+cat("Chosen on validation:", best, "\n")
+```
+
+`auc` is the chance that a client who subscribes is ranked above one who does not: 0.5 is guessing, 1 is perfect. `top20` is the share of all subscribers found by calling only the best-ranked fifth of clients; calling at random would find 0.2.
+
+The model is **chosen on the validation periods**. The test columns are only for reporting.
+
+Two things to notice. **Scores are modest**: on the validation periods every method is only a little better than guessing. And **the simple rule is hard to beat**: in the test period, calling last campaign's successes first reaches as many subscribers in the top fifth as any model. The models rank the rest of the list better, which is why their `auc` is higher.
+
+```{r validation-periods}
+round(tapply(validation$auc, list(validation$model, validation$period), mean), 3)
+```
+
+## 5.1 Two Ways to Get a Flattering Result
+
+```{r flattering}
+random_auc <- function(fit) {
+  set.seed(1)
+  fold <- sample(rep(1:5, length.out = n))
+  predicted <- numeric(n)
+  for (k in 1:5) predicted[fold == k] <- fit(d[fold != k, ])(d[fold == k, ])
+  auc(d$y, predicted)
+}
+test <- periods$final$test
+with_duration <- fit_boost_with(c(FEATURES, "duration"))(d[periods$final$train, ],
+                                                         data.frame(max_depth = 3, nrounds = 300))
+data.frame(
+  how = c("Honest: past predicts future", "Rows shuffled at random", "Call length included"),
+  xgboost_auc = round(c(results$test_auc[results$model == "XGBoost"],
+                        random_auc(function(train) fit_boost_with(FEATURES)(train, data.frame(max_depth = 3, nrounds = 300))),
+                        auc(d$y[test], with_duration(d[test, ]))), 3)
+)
+```
+
+# 6. What the Chosen Model Is Worth
+
+```{r gains}
+chosen <- runs[[which(jobs$model == best & jobs$period == "final")]]$predicted
+actual <- d$y[test]
+share <- seq(0.05, 1, by = 0.05)
+found <- sapply(share, function(s) found_in_top(actual, chosen, s))
+
+plot(c(0, share), c(0, found), type = "l", lwd = 2, col = "steelblue",
+     xlab = "Share of clients called (best first)", ylab = "Share of subscribers reached",
+     main = "Test period")
+abline(0, 1, lty = 2, col = "gray")
+legend("bottomright", c(best, "Calling at random"), col = c("steelblue", "gray"), lty = 1:2)
+
+top <- c(0.1, 0.2, 0.3, 0.5, 1)
+data.frame(share_called = top,
+           subscribers_reached = round(sapply(top, function(s) found_in_top(actual, chosen, s)), 3),
+           yes_per_call = round(sapply(top, function(s) found_in_top(actual, chosen, s) * mean(actual) / s), 3))
+```
+
+## 6.1 The Probabilities Cannot Be Trusted, Only the Order
+
+```{r calibration}
+band <- cut(rank(chosen, ties.method = "first"), 5, labels = c("lowest fifth", "2nd", "3rd", "4th", "highest fifth"))
+data.frame(predicted = round(as.vector(tapply(chosen, band, mean)), 3),
+           actual = round(as.vector(tapply(actual, band, mean)), 3),
+           row.names = levels(band))
+```
+
+The model learned from a time when far fewer people said yes, so its percentages are much too low for the test period. **Use it to rank clients, not to say how likely each one is.**
+
+## 6.2 Does Calling Fewer People Pay?
+
+This needs figures the data does not give. **Assume** a call costs 1 unit and a subscription is worth 10.
+
+```{r profit}
+profit <- function(s) 10 * found_in_top(actual, chosen, s) * sum(actual) - 1 * round(s * length(actual))
+worth <- data.frame(share_called = top,
+                    profit = round(sapply(top, profit)),
+                    profit_per_call = round(sapply(top, function(s) profit(s) / round(s * length(actual))), 2))
+worth
+```
+
+With these assumed figures a call pays for itself if more than 1 in 10 say yes. In the test period even the lowest-ranked fifth did, so **calling everyone earns the most in total**. Ranking matters when calls are limited, or cost more relative to a sale: the best-ranked calls earn about twice as much each as the average call.
+
+# 7. What the Model Relies On
+
+```{r importance}
+model <- MODELS[[best]](d[periods$final$train, ])
+test_rows <- d[test, ]
+base <- auc(actual, model(test_rows))
+used <- if (grepl("without date", best)) setdiff(FEATURES, CALENDAR) else FEATURES
+set.seed(7)
+drop_in_auc <- sapply(used, function(f) {
+  mean(replicate(5, {
+    shuffled <- test_rows
+    shuffled[[f]] <- sample(shuffled[[f]])
+    base - auc(actual, model(shuffled))
+  }))
+})
+par(mar = c(4, 7, 3, 1))
+barplot(tail(sort(drop_in_auc), 10), horiz = TRUE, las = 1, col = "steelblue",
+        xlab = "Fall in AUC when shuffled", main = "Most used information")
+round(sort(drop_in_auc, decreasing = TRUE), 3)
+```
+
+This shows what the model uses, not what makes people say yes.
+
+# 8. Save the Model
+
+The chosen method is fitted on all rows, so that it includes the most recent period.
+
+```{r save}
+saved <- list(name = best, predict = MODELS[[best]](d), levels = lapply(Filter(is.factor, d), levels))
+saveRDS(saved, "bank_model.rds")
+cat("Saved:", best, "\n")
+```
+
+# 9. Limits
+
+* One bank, one product, 2008 to 2010, which includes a financial crisis. It will not carry over to today.
+* The data only covers people the bank chose to call.
+* `campaign` counts the calls in the current campaign, so it is only known as the calls happen.
+* Age and marital status are inputs. A real system would need a fairness review.
+* A model like this needs to be checked and retrained often, because success rates move.

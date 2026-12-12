@@ -7,6 +7,7 @@ Machine learning projects written as R Markdown analyses. All are learning proje
 | [Taxi Fare Prediction](Taxifare%20Prediction) | What will a New York taxi trip cost? | Random Forest and XGBoost are level, off by about $2.10 on average |
 | [H1N1 Vaccine Uptake](Vaccine%20Prediction) | Did a survey respondent get the H1N1 vaccine? | XGBoost, ROC AUC 0.863 |
 | [Concrete Strength](Concrete%20Strength%20Prediction) | How strong will this concrete mix be? | XGBoost, typical error 3.7 MPa on unseen mixes |
+| [Bank Marketing](Bank%20Marketing) | Which clients should the bank call first? | Top fifth of the list reaches 34% of subscribers |
 
 Each folder has its data, the analysis, the saved model and a README with the method and limits.
 
