@@ -1,0 +1,203 @@
+---
+title: "How Many Bikes Will Be Rented Next Week?"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+```
+
+# Goal
+
+Forecast a bike-share system's **daily rentals for the coming week**, and find the **unusual days** in its history.
+
+**Data:** Fanaee-T, H. (2013), *Bike Sharing*, UCI Machine Learning Repository, <https://doi.org/10.24432/C5W894>, licensed CC BY 4.0: daily totals of Capital Bikeshare in Washington D.C. for 2011 and 2012, with weather. Fanaee-T, H. and Gama, J. (2013), *Progress in Artificial Intelligence*.
+
+# 1. Load and Check
+
+```{r load}
+source("models.R")
+raw <- read.csv("day.csv")
+d <- load_days()
+cat("Days:", nrow(d), " from", format(min(d$date)), "to", format(max(d$date)), " missing days:", sum(diff(d$date) != 1), "\n")
+cat("casual + registered = total on every day:", all(d$casual + d$registered == d$cnt), "\n")
+cat("Days with zero humidity (a fault, replaced by the median):", format(as.Date(raw$dteday[raw$hum == 0])), "\n")
+cat("Days where 'feels like' is far from the temperature (not used):", format(as.Date(raw$dteday[abs(raw$temp - raw$atemp) > 0.2])), "\n")
+```
+
+`casual` and `registered` add up to the total, so they cannot be used to predict it.
+
+# 2. The Shape of the Data
+
+```{r history}
+par(mar = c(3, 4, 3, 1))
+plot(d$date, d$cnt, type = "l", col = "steelblue", xlab = "", ylab = "Rentals", main = "Daily rentals")
+lines(d$date, stats::filter(d$cnt, rep(1 / 28, 28), sides = 2), lwd = 2)
+```
+
+```{r patterns}
+par(mfrow = c(1, 2), mar = c(4, 4, 3, 1))
+boxplot(cnt ~ mnth, data = d, xlab = "Month", ylab = "Rentals", main = "Season", col = "gray85")
+boxplot(cnt ~ weekday, data = d, names = c("Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"), xlab = "", ylab = "Rentals", las = 2,
+        main = "Weekday", col = "gray85")
+round(tapply(d$cnt, format(d$date, "%Y"), mean))
+```
+
+The service grew strongly from one year to the next, and there is a strong yearly cycle.
+
+# 3. How the Forecasts Are Tested
+
+A forecast may only use what had happened by the day it was made. So the test walks forward through time:
+
+* every week, fit on **all days so far** and forecast the **next 7 days**;
+* **January to June 2012** is used to choose the method;
+* **July to December 2012** is the test, used to report.
+
+Two methods are also run with the weather each day actually had. Nobody knows that a week ahead, so they are **not forecasts**: they show what a perfect weather forecast could add.
+
+```{r backtest}
+library(parallel)
+
+first_2012 <- which(d$date == as.Date("2012-01-01")) - 1
+origins <- seq(first_2012, nrow(d) - 1, by = 7)
+all_methods <- c(METHODS, WITH_WEATHER)
+jobs <- expand.grid(method = names(all_methods), origin = origins, stringsAsFactors = FALSE)
+
+run_job <- function(j) {
+  origin <- jobs$origin[j]
+  predicted <- week_after(all_methods[[jobs$method[j]]], d, origin)
+  rows <- origin + seq_along(predicted)
+  data.frame(method = jobs$method[j], date = d$date[rows], actual = d$cnt[rows], predicted = predicted)
+}
+
+cl <- makeCluster(max(1, min(10, detectCores() - 2)))
+here <- getwd()
+clusterExport(cl, "here", envir = environment())
+invisible(clusterEvalQ(cl, { setwd(here); source("models.R"); all_methods <- c(METHODS, WITH_WEATHER) }))
+clusterExport(cl, c("d", "jobs"), envir = environment())
+environment(run_job) <- globalenv()
+runs <- do.call(rbind, parLapplyLB(cl, seq_len(nrow(jobs)), run_job))
+stopCluster(cl)
+
+runs$period <- ifelse(runs$date < as.Date("2012-07-01"), "choose", "test")
+cat("Forecasts per method:", nrow(runs) / length(all_methods), "\n")
+```
+
+# 4. Results
+
+```{r results}
+score <- function(method, period) {
+  r <- runs[runs$method == method & runs$period == period, ]
+  error <- r$actual - r$predicted
+  c(MAE = mean(abs(error)), typical_pct = 100 * median(abs(error) / r$actual), bias = mean(r$predicted - r$actual))
+}
+table_of <- function(names_in) {
+  t <- data.frame(method = names_in,
+                  t(sapply(names_in, score, period = "choose")),
+                  t(sapply(names_in, score, period = "test")), row.names = NULL)
+  names(t) <- c("method", "choose_MAE", "choose_pct", "choose_bias", "test_MAE", "test_pct", "test_bias")
+  t[order(t$choose_MAE), ]
+}
+results <- table_of(names(METHODS))
+print(format(results, digits = 3), row.names = FALSE)
+best <- results$method[1]
+cat("Chosen on January-June:", best, "\n")
+```
+
+`MAE` is the average miss in rentals; `pct` is the typical (median) miss as a share of the day's rentals; `bias` above zero means forecasts run high.
+
+**The best methods are level.** ARIMA, exponential smoothing and random forest are within 1% of each other in the choosing period, so picking ARIMA is close to a coin toss. In the test period XGBoost happened to do best. The sophisticated methods beat the four-week average by about 10% in the choosing period and 5% in the test.
+
+```{r weather-known}
+print(format(table_of(names(WITH_WEATHER)), digits = 3), row.names = FALSE)
+```
+
+**Weather is the main thing missing.** Told the actual weather, XGBoost's test error falls to 649, about 30% below ARIMA's 923. A real weather forecast is imperfect, so the true gain would be smaller.
+
+```{r forecast-plot}
+chosen <- runs[runs$method == best & runs$period == "test", ]
+par(mar = c(3, 4, 3, 1))
+plot(chosen$date, chosen$actual, type = "l", col = "gray40", xlab = "", ylab = "Rentals",
+     main = paste("Test period:", best))
+lines(chosen$date, chosen$predicted, col = "steelblue", lwd = 2)
+legend("bottomleft", c("actual", "forecast a week or less ahead"), col = c("gray40", "steelblue"), lwd = c(1, 2), cex = 0.8)
+```
+
+## 4.1 How Wide Should the Range Be?
+
+The range comes from how wrong the chosen method was in the choosing period, and is then checked on the test period.
+
+```{r interval}
+past <- runs[runs$method == best & runs$period == "choose", ]
+band <- quantile(past$actual / past$predicted, c(0.1, 0.9))
+inside <- chosen$actual >= chosen$predicted * band[1] & chosen$actual <= chosen$predicted * band[2]
+cat("80% range: from", round(band[1], 2), "to", round(band[2], 2), "times the forecast\n")
+cat("Share of test days inside it:", round(mean(inside), 3), "\n")
+saveRDS(list(method = best, band = as.numeric(band)), "forecast_settings.rds")
+```
+
+The range is wide: a forecast of 4,000 rentals means roughly 3,100 to 5,300. It covered 84% of test days, close to the 80% intended.
+
+# 5. Unusual Days
+
+Here the question is different: not "what will happen" but **"which days were not what the season, weekday, holiday and weather would suggest?"** All of the data, including that day's weather, may be used.
+
+A regression of the logarithm of rentals is fitted in a way that pays little attention to extreme days (`rlm`), and days far from it are flagged.
+
+```{r anomalies}
+library(MASS)
+library(splines)
+
+about <- data.frame(y = log(d$cnt), day = seq_len(nrow(d)), calendar(d$date, d$holiday),
+                    d[, c("temp", "hum", "windspeed")], sky = factor(d$weathersit))
+about$weekday <- factor(about$weekday)
+unusual <- function(formula) {
+  model <- rlm(formula, data = about, maxit = 100)
+  miss <- about$y - fitted(model)
+  list(score = (miss - median(miss)) / mad(miss), expected = exp(fitted(model)))
+}
+base <- y ~ ns(day, 6) + weekday + holiday + season_sin + season_cos + season_sin2 + season_cos2
+plain <- unusual(base)
+weather <- unusual(update(base, . ~ . + temp + I(temp^2) + hum + windspeed + sky))
+
+flagged <- which(abs(weather$score) > 3.5)
+list_days <- function(rows) data.frame(date = format(d$date[rows]), weekday = format(d$date[rows], "%a"),
+                                       rentals = d$cnt[rows], expected = round(weather$expected[rows]),
+                                       score = round(weather$score[rows], 1), holiday = d$holiday[rows],
+                                       sky = d$weathersit[rows])
+cat("Days flagged:", length(flagged), "of", nrow(d), " (low:", sum(weather$score[flagged] < 0), " high:", sum(weather$score[flagged] > 0), ")\n")
+print(list_days(flagged[order(weather$score[flagged])]), row.names = FALSE)
+```
+
+`score` is how many typical misses the day is from what was expected. `sky` runs from 1 (clear) to 3 (rain or snow).
+
+```{r anomaly-plot}
+par(mar = c(3, 4, 3, 1))
+plot(d$date, d$cnt, type = "l", col = "gray60", xlab = "", ylab = "Rentals", main = "Flagged days")
+points(d$date[flagged], d$cnt[flagged], pch = 16, col = ifelse(weather$score[flagged] < 0, "firebrick", "darkgreen"))
+```
+
+## 5.1 Are Known Events Found?
+
+A few dates when something out of the ordinary is expected:
+
+```{r known}
+events <- as.Date(c("2011-08-27", "2011-11-24", "2012-10-29", "2012-10-30", "2012-11-22", "2011-12-25", "2012-12-25"))
+names_of <- c("Hurricane Irene", "Thanksgiving 2011", "Hurricane Sandy", "Day after Sandy", "Thanksgiving 2012",
+              "Christmas 2011", "Christmas 2012")
+rows <- match(events, d$date)
+data.frame(event = names_of, date = format(events), rentals = d$cnt[rows],
+           score_without_weather = round(plain$score[rows], 1), score_with_weather = round(weather$score[rows], 1),
+           flagged = abs(weather$score[rows]) > 3.5)
+```
+
+All seven are flagged, and the list was written before the results were seen. Hurricane Sandy stands far above everything else.
+
+Many flagged days fall around Christmas and Thanksgiving. The data's `holiday` column marks only official days off, so the model does not know these are special: a better calendar would move them from "unusual" to "expected".
+
+# 6. Limits
+
+* Only two years, so each time of year has been seen once before at most when it is forecast.
+* One city's service while it was growing quickly.
+* Daily totals say nothing about which stations will run out of bikes.
+* A flagged day is unusual, not explained. The reason has to be looked up.

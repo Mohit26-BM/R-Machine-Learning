@@ -11,6 +11,7 @@ Machine learning projects written as R Markdown analyses. All are learning proje
 | [Dry Bean Classification](Dry%20Bean%20Classification) | Which of seven types is this bean? | Support vector machine, 92.7% accuracy |
 | [Spotify Song Clusters](Spotify%20Song%20Clusters) | Do songs fall into natural groups? | Only weakly: energetic songs against quiet acoustic ones |
 | [Grocery Basket Rules](Grocery%20Basket%20Rules) | What is bought together? | Many rules are chance; suggestions barely beat best sellers |
+| [Bike Rental Forecasting](Bike%20Rental%20Forecasting) | How many rentals next week, and which days were unusual? | Typical miss about 9%; Hurricane Sandy stands out |
 
 Each folder has its data, the analysis, the saved model and a README with the method and limits.
 
