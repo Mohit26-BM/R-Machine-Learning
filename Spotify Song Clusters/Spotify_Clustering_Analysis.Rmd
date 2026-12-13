@@ -1,0 +1,229 @@
+---
+title: "Do Songs Fall Into Natural Groups?"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+```
+
+# Goal
+
+Group songs by **how they sound**, using Spotify's audio features and no genre labels, and check honestly whether the groups are real.
+
+**Data:** Salvatore Rastelli, *Spotify and Youtube*, [Kaggle](https://www.kaggle.com/datasets/salvatorerastelli/spotify-and-youtube), published as CC0 (public domain), collected on 7 February 2023. It lists popular songs of about two thousand artists. `songs.csv` keeps the names, the audio features and the play counts.
+
+# 1. Load and Clean
+
+```{r load}
+source("models.R")
+raw <- read.csv("songs.csv", encoding = "UTF-8")
+d <- load_songs()
+cat("Rows in the file:", nrow(raw), "\n")
+cat("Rows with no audio features:", sum(!complete.cases(raw[, SOUND])), "  with no tempo:", sum(raw$Tempo == 0, na.rm = TRUE), "\n")
+cat("Songs kept, one row each:", nrow(d), "\n")
+```
+
+A song by several artists appears once for each of them. Left like that, those songs would count several times, so they are merged.
+
+# 2. The Audio Features
+
+```{r features}
+par(mfrow = c(3, 3), mar = c(3, 3, 2, 1))
+for (f in SOUND) hist(d[[f]], breaks = 40, main = f, xlab = "", col = "steelblue", border = NA)
+```
+
+Speechiness, instrumentalness and liveness pile up near zero with a long tail, so their logarithm is used. Every feature is then put on the same scale.
+
+```{r correlations}
+x <- sound_matrix(d)
+round(cor(x), 2)
+```
+
+# 3. Principal Components
+
+```{r pca}
+parts <- prcomp(x)
+round(cumsum(parts$sdev^2) / sum(parts$sdev^2), 3)
+round(parts$rotation[, 1:3], 2)
+```
+
+```{r pca-plot}
+set.seed(1)
+shown <- sample(nrow(x), 5000)
+smoothScatter(parts$x[, 1], parts$x[, 2], xlab = "First component", ylab = "Second component",
+              main = "All songs on the two main components")
+```
+
+# 4. How Many Groups?
+
+For each number of groups, three things are measured:
+
+* **silhouette**: are songs closer to their own group than to the next one?
+* **stability**: do two separate halves of the data give the same groups?
+* **the same two for made-up data with no groups in it**, with the same spread and correlations. A real grouping should beat this clearly.
+
+```{r choose-k}
+library(parallel)
+
+ks <- 2:10
+datasets <- c(list(x), lapply(1:3, function(i) ungrouped_copy(x, i)))   # the real songs, then three copies
+jobs <- expand.grid(k = ks, data = seq_along(datasets))
+
+run_job <- function(j) {
+  m <- datasets[[jobs$data[j]]]
+  k <- jobs$k[j]
+  c(silhouette = silhouette_of(m, run_kmeans(m, k)$cluster), stability = stability(m, k))
+}
+
+cl <- makeCluster(max(1, min(10, detectCores() - 2)))
+here <- getwd()
+clusterExport(cl, "here", envir = environment())
+invisible(clusterEvalQ(cl, { setwd(here); source("models.R") }))
+clusterExport(cl, c("datasets", "jobs"), envir = environment())
+environment(run_job) <- globalenv()
+measured <- do.call(rbind, parLapplyLB(cl, seq_len(nrow(jobs)), run_job))
+stopCluster(cl)
+
+real <- measured[jobs$data == 1, ]
+fake <- lapply(ks, function(k) t(measured[jobs$data > 1 & jobs$k == k, ]))
+table_k <- data.frame(
+  groups = ks,
+  silhouette = real[, "silhouette"],
+  silhouette_no_groups = sapply(fake, function(f) mean(f["silhouette", ])),
+  stability = real[, "stability"],
+  stability_no_groups = sapply(fake, function(f) mean(f["stability", ]))
+)
+print(round(table_k, 3), row.names = FALSE)
+```
+
+```{r choose-k-plot}
+par(mfrow = c(1, 2), mar = c(4, 4, 3, 1))
+for (measure_name in c("silhouette", "stability")) {
+  both <- table_k[, c(measure_name, paste0(measure_name, "_no_groups"))]
+  matplot(ks, both, type = "b", pch = c(16, 1), lty = 1:2, col = c("steelblue", "gray50"),
+          ylim = range(0, both), xlab = "Number of groups", ylab = "", main = measure_name)
+  legend("bottomleft", c("real songs", "no-group copy"), pch = c(16, 1), col = c("steelblue", "gray50"), cex = 0.7)
+}
+```
+
+**Rule used to choose:** among numbers of groups that are stable (stability of at least 0.9), take the one whose silhouette beats the no-group copy by the most.
+
+```{r chosen-k}
+excess <- table_k$silhouette - table_k$silhouette_no_groups
+stable <- table_k$stability >= 0.9
+k <- if (any(stable)) ks[stable][which.max(excess[stable])] else ks[which.max(table_k$stability)]
+chosen <- table_k[table_k$groups == k, ]
+cat("Chosen number of groups:", k, "\n")
+cat("Silhouette:", round(chosen$silhouette, 3), "  in made-up data with no groups:", round(chosen$silhouette_no_groups, 3), "\n")
+```
+
+A silhouette near 1 means well separated groups; below about 0.25 the groups run into each other.
+
+Only **two** groups pass the rule. They are stable, but weakly separated: the silhouette is low, and only moderately above that of the made-up data. Larger numbers of groups do little better than data with no groups at all.
+
+# 5. The Groups
+
+```{r groups}
+model <- run_kmeans(x, k)
+group <- factor(match(model$cluster, order(-table(model$cluster))), levels = 1:k)   # largest first
+profile <- aggregate(as.data.frame(x), list(group = group), mean)
+cat("Songs in each group:\n"); print(table(group))
+print(data.frame(group = profile$group, round(profile[, -1], 2)), row.names = FALSE)
+```
+
+The values are in standard deviations: 0 is an average song, +1 is well above average.
+
+```{r groups-plot}
+par(mar = c(8, 4, 3, 1))
+colours <- hcl.colors(k, "Dark 3")
+barplot(as.matrix(profile[, SOUND]), beside = TRUE, col = colours, las = 2, ylab = "Above or below average",
+        ylim = range(profile[, SOUND]) * 1.15, main = "Sound of each group")
+legend("topleft", paste("Group", 1:k), fill = colours, cex = 0.8, bty = "n")
+```
+
+**Group 1** (about four songs in five) is louder, more energetic, more danceable and more cheerful. **Group 2** is quiet and acoustic: low energy and loudness, high acousticness and instrumentalness, and lower valence (sadder or calmer).
+
+```{r examples}
+# the best known songs in each group
+for (g in 1:k) {
+  inside <- d[group == g, ]
+  top <- head(inside[order(-inside$Stream), ], 6)
+  cat("\nGroup", g, "\n")
+  cat(sprintf("  %s - %s", top$Artists, top$Track), sep = "\n")
+}
+```
+
+# 6. Do Other Methods Agree?
+
+```{r hierarchical}
+set.seed(3)
+sampled <- sample(nrow(x), 5000)
+tree <- hclust(dist(x[sampled, ]), method = "ward.D2")
+ward <- cutree(tree, k)
+cat("Agreement of hierarchical (Ward) clustering with k-means:", round(adjusted_rand(group[sampled], ward), 2), "\n")
+```
+
+**Density-based clustering** (DBSCAN) looks for dense regions separated by thin ones, without being told how many.
+
+```{r dbscan}
+min_points <- 2 * ncol(x)
+reach <- sort(kNNdist(x, k = min_points))
+density <- do.call(rbind, lapply(c(0.80, 0.90, 0.95, 0.98), function(q) {
+  eps <- unname(quantile(reach, q))
+  found <- dbscan(x, eps = eps, minPts = min_points)$cluster
+  sizes <- sort(table(found[found > 0]), decreasing = TRUE)
+  data.frame(radius = round(eps, 2), groups = length(sizes), share_in_largest = round(sum(sizes[1]) / nrow(x), 3),
+             share_in_second = round(if (length(sizes) > 1) sizes[[2]] / nrow(x) else 0, 3),
+             share_left_out = round(mean(found == 0), 3))
+}))
+density
+```
+
+DBSCAN finds **one cloud of songs** with a few outliers, at every radius tried: there is no thin region separating one kind of song from another. Hierarchical clustering agrees with k-means only moderately. So the two groups are a useful way to cut a continuous cloud, not two distinct kinds of song.
+
+# 7. Do the Groups Mean Anything Outside the Audio?
+
+Artist names and play counts were not used to make the groups, so they are a fair check.
+
+```{r artists}
+# for artists with several songs: how often are two of their songs in the same group?
+pairs_together <- function(groups) {
+  t <- table(d$Artist, groups)
+  n <- rowSums(t)
+  sum(t * (t - 1)) / sum(n * (n - 1))
+}
+set.seed(2)
+cat("Same artist, two songs in the same group:", round(pairs_together(group), 3), "\n")
+cat("The same if groups were handed out at random:", round(pairs_together(sample(group)), 3), "\n")
+```
+
+```{r popularity}
+round(tapply(d$Stream, group, median, na.rm = TRUE) / 1e6, 1)
+```
+
+The second table is the typical number of Spotify streams, in millions, for each group.
+
+Two songs by one artist fall in the same group noticeably more often than chance, so the split does capture something real about an artist's sound. Songs in the energetic group are also typically streamed more. That is an association, not a reason to make songs louder.
+
+# 8. Songs That Sound Alike
+
+Groups are coarse. For a recommendation it is better to take the songs nearest to one song.
+
+```{r neighbours}
+set.seed(4)
+queries <- sample(nrow(d), 2000)
+same_artist <- sapply(queries, function(i) mean(d$Artist[most_alike(x, i)] == d$Artist[i]))
+artist_share <- as.vector(table(d$Artist)[d$Artist[queries]] - 1) / (nrow(d) - 1)
+cat("Share of the 10 nearest songs that are by the same artist:", round(mean(same_artist), 3), "\n")
+cat("Share expected from picking at random:", round(mean(artist_share), 4), "\n")
+```
+
+The nearest songs are by the same artist many times more often than chance, using only nine numbers that know nothing about artists. It is still only a small share of them.
+
+# 9. Limits
+
+* Popular songs only, as they stood in February 2023.
+* The audio features are Spotify's own estimates; how they are calculated is not published.
+* "Sounds alike" here means similar in these nine numbers. It ignores melody, lyrics, language and era.
+* k-means always returns groups, whether or not the data has them. Section 4 is what says how much to believe them.
